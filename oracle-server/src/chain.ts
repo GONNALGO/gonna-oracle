@@ -154,6 +154,10 @@ export class HttpChainClient implements ChainClient {
   private stageCache: StageCache | null = null;
   /** Header sent on every indexer fetch; empty object on the keyless free tier. */
   private nodeHeaders: Record<string, string>;
+  /** Optional durable store for the stage cache, so a fresh boot resumes from
+   *  the watermark instead of re-scanning the whole chain (the call storm). */
+  private cacheKV?: { get(): Promise<string | null>; set(v: string): Promise<void> };
+  private cacheLoaded = false;
 
   constructor(opts: {
     algodUrl: string;
@@ -163,6 +167,7 @@ export class HttpChainClient implements ChainClient {
     algodToken?: string;
     indexerToken?: string;
     tokenHeader?: string;
+    cacheKV?: { get(): Promise<string | null>; set(v: string): Promise<void> };
   }) {
     const header = (opts.tokenHeader ?? 'X-Algo-API-Token').trim() || 'X-Algo-API-Token';
     const algodTok = (opts.algodToken ?? '').trim();
@@ -171,6 +176,7 @@ export class HttpChainClient implements ChainClient {
     this.algod = new algosdk.Algodv2(algodTok ? { [header]: algodTok } : '', opts.algodUrl, '');
     this.indexerUrl = opts.indexerUrl.replace(/\/+$/, '');
     this.nodeHeaders = idxTok ? { [header]: idxTok } : {};
+    this.cacheKV = opts.cacheKV;
     this.appId = opts.appId;
     this.treasuryAddr = opts.treasuryAddr;
     this.selCreate = methodSelector(CREATE_SIG);
@@ -259,7 +265,30 @@ export class HttpChainClient implements ChainClient {
 
   /** Port of fetchArenaCreateStages: oldest-first indexer pagination of
    *  create-ish app calls, sequential cid mapping, count cross-check. */
+  /** Persist the current stage cache (fire-and-forget; never blocks a scan). */
+  private persistStageCache(): void {
+    if (!this.cacheKV || !this.stageCache) return;
+    const snapshot = JSON.stringify(this.stageCache);
+    void Promise.resolve(this.cacheKV.set(snapshot)).catch((e) =>
+      console.error('[oracle] stage cache persist failed:', e instanceof Error ? e.message : String(e)),
+    );
+  }
+
   private async scanStages(force: boolean): Promise<StageCache | null> {
+    // One-time warm load from the durable store: resume from the saved
+    // watermark instead of re-scanning from cid 0 on every fresh boot.
+    if (this.cacheKV && !this.cacheLoaded) {
+      this.cacheLoaded = true;
+      try {
+        const raw = await this.cacheKV.get();
+        if (raw && !this.stageCache) {
+          const loaded = JSON.parse(raw) as StageCache;
+          if (loaded && typeof loaded.fromCid === 'number' && loaded.stages) this.stageCache = loaded;
+        }
+      } catch {
+        /* corrupt/absent cache row: treat as cold, scan normally */
+      }
+    }
     if (!force && this.stageCache && Date.now() - this.stageCache.at < STAGE_MEMO_MS) return this.stageCache;
     let total: number;
     try {
@@ -329,6 +358,7 @@ export class HttpChainClient implements ChainClient {
           }
           cache = { fromCid: cid, stages, at: Date.now(), total };
           this.stageCache = cache;
+          this.persistStageCache(); // durable: survive the next cold boot
         }
         // mismatch: bank NOTHING, keep the old watermark (unmapped cids fall
         // through to the fallback tier only if we never had a good scan)
