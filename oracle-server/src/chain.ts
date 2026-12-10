@@ -110,6 +110,40 @@ function methodSelector(sig: string): Uint8Array {
   return m.getSelector();
 }
 
+/**
+ * Retry wrapper for upstream node calls (algod/indexer). The free Nodely/
+ * Algonode pool throttles backend/datacenter traffic with 403/429; a single
+ * hiccup must NOT take the oracle down. We retry transient failures with
+ * exponential backoff + jitter instead of letting the error bubble to a
+ * process exit (which, under Render, triggers a restart that re-hammers the
+ * node — the self-inflicted crash-loop). Non-transient errors rethrow at once.
+ */
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  label: string,
+  opts?: { retries?: number; baseMs?: number; capMs?: number },
+): Promise<T> {
+  const retries = opts?.retries ?? 4;
+  const baseMs = opts?.baseMs ?? 800;
+  const capMs = opts?.capMs ?? 8000;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      if (attempt === retries) break;
+      const backoff = Math.min(capMs, baseMs * 2 ** attempt);
+      const wait = backoff / 2 + Math.random() * (backoff / 2); // jitter
+      console.error(
+        `[oracle] ${label} failed (attempt ${attempt + 1}/${retries + 1}): ${e instanceof Error ? e.message : String(e)} — retrying in ${Math.round(wait)}ms`,
+      );
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  throw lastErr;
+}
+
 export class HttpChainClient implements ChainClient {
   private algod: algosdk.Algodv2;
   private indexerUrl: string;
@@ -118,10 +152,25 @@ export class HttpChainClient implements ChainClient {
   private selCreate: Uint8Array;
   private selSpawn: Uint8Array;
   private stageCache: StageCache | null = null;
+  /** Header sent on every indexer fetch; empty object on the keyless free tier. */
+  private nodeHeaders: Record<string, string>;
 
-  constructor(opts: { algodUrl: string; indexerUrl: string; appId: number; treasuryAddr: string }) {
-    this.algod = new algosdk.Algodv2('', opts.algodUrl, '');
+  constructor(opts: {
+    algodUrl: string;
+    indexerUrl: string;
+    appId: number;
+    treasuryAddr: string;
+    algodToken?: string;
+    indexerToken?: string;
+    tokenHeader?: string;
+  }) {
+    const header = (opts.tokenHeader ?? 'X-Algo-API-Token').trim() || 'X-Algo-API-Token';
+    const algodTok = (opts.algodToken ?? '').trim();
+    const idxTok = (opts.indexerToken ?? opts.algodToken ?? '').trim();
+    // Algodv2 accepts a header object as its first arg; '' keeps the free tier.
+    this.algod = new algosdk.Algodv2(algodTok ? { [header]: algodTok } : '', opts.algodUrl, '');
     this.indexerUrl = opts.indexerUrl.replace(/\/+$/, '');
+    this.nodeHeaders = idxTok ? { [header]: idxTok } : {};
     this.appId = opts.appId;
     this.treasuryAddr = opts.treasuryAddr;
     this.selCreate = methodSelector(CREATE_SIG);
@@ -133,7 +182,10 @@ export class HttpChainClient implements ChainClient {
   }
 
   async getGlobalState(): Promise<GlobalState> {
-    const app = (await this.algod.getApplicationByID(this.appId).do()) as {
+    const app = (await withRetry(
+      () => this.algod.getApplicationByID(this.appId).do(),
+      'algod.getApplicationByID',
+    )) as {
       params: { globalState?: { key: Uint8Array; value: { type: number; bytes?: Uint8Array | string; uint?: number | bigint } }[] };
     };
     const out: Partial<GlobalState> = {};
@@ -237,7 +289,7 @@ export class HttpChainClient implements ChainClient {
           'next-token'?: string;
         };
         try {
-          const r = await fetch(url);
+          const r = await withRetry(() => fetch(url, { headers: this.nodeHeaders }), 'indexer.appl-scan');
           if (!r.ok) throw new Error('indexer http ' + r.status);
           j = (await r.json()) as typeof j;
         } catch {
@@ -314,7 +366,7 @@ export class HttpChainClient implements ChainClient {
         'next-token'?: string;
       };
       try {
-        const r = await fetch(url);
+        const r = await withRetry(() => fetch(url, { headers: this.nodeHeaders }), 'indexer.treasury-scan');
         if (!r.ok) throw new Error('indexer http ' + r.status);
         j = (await r.json()) as typeof j;
       } catch {
@@ -362,7 +414,10 @@ export class HttpChainClient implements ChainClient {
       /* fall back to indexer */
     }
     try {
-      const r = await fetch(`${this.indexerUrl}/v2/transactions/${encodeURIComponent(txid)}`);
+      const r = await withRetry(
+        () => fetch(`${this.indexerUrl}/v2/transactions/${encodeURIComponent(txid)}`, { headers: this.nodeHeaders }),
+        'indexer.tx-lookup',
+      );
       if (r.ok) {
         const j = (await r.json()) as {
           transaction?: { 'payment-transaction'?: { amount: number; receiver: string }; note?: string; 'tx-type'?: string };
