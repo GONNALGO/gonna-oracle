@@ -209,6 +209,9 @@ async function main(): Promise<void> {
   // never returned by the API, never written to the DB.
   const mnemonic = resolveMnemonic(cfg);
   const signer = signerFromMnemonic(mnemonic);
+  // Store opened BEFORE the chain clients so each one gets a durable kv-backed
+  // stage cache (resume from watermark instead of re-scanning from genesis).
+  const store = await openStore(cfg); // turso when configured, else local SQLite
   // v3 flip: one chain client per served app (primary = cfg.appId). Legacy
   // v2.1 cards keep settling through the same instance.
   const chains = new Map<number, HttpChainClient>();
@@ -221,6 +224,10 @@ async function main(): Promise<void> {
       algodToken: cfg.algodToken,
       indexerToken: cfg.indexerToken,
       tokenHeader: cfg.nodeTokenHeader,
+      cacheKV: {
+        get: () => Promise.resolve(store.kvGet(`stagecache:${id}`)),
+        set: (v: string) => Promise.resolve(store.kvSet(`stagecache:${id}`, v)),
+      },
     });
     // Resilient boot: a real config mismatch ("boot assert FAILED") is fatal
     // and exits. A transient upstream error (node 403/429/timeout) must NOT
@@ -230,7 +237,6 @@ async function main(): Promise<void> {
     chains.set(id, ch);
   }
   const chain = chains.get(cfg.appId)!;
-  const store = await openStore(cfg); // turso when configured, else local SQLite
   // SEV-2b warnings (M-1): receipts on ephemeral local storage do not survive
   // a redeploy on the free tier. Mainnet should set TURSO_URL/TURSO_AUTH_TOKEN.
   if (!cfg.tursoUrl) {
